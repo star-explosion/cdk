@@ -1,0 +1,199 @@
+name: Compare complete PDB and XYZ file conversions
+on:
+  push:
+    branches: ['verify/coordinate-format-files-2a082da']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/cdk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2a082da8c4e5eadaaf1ee940b967f0bc0dc22b18
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify source files and versions
+        run: |
+          set -euxo pipefail
+          git log --oneline -2
+          test "$(git rev-parse HEAD)" = 2a082da8c4e5eadaaf1ee940b967f0bc0dc22b18
+          test "$(git rev-parse HEAD^)" = f0f2545d868de395a7edfb3416d80ab73f0a3651
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' storage/io/src/main/java/org/openscience/cdk/io/FormatStringBuilder.java storage/io/src/test/java/org/openscience/cdk/io/FormatStringBuilderTest.java)"
+          mvn -v
+          lscpu | grep -m1 'Model name'
+      - name: Build and test PDB, I/O and required modules
+        run: |
+          set -euo pipefail
+          mvn -q -B -pl storage/pdb -am clean install
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          reports=list(pathlib.Path('.').glob('**/target/surefire-reports/TEST-*.xml'))
+          for group in ['storage/io/', 'storage/pdb/', '']:
+              items=[ET.parse(p).getroot() for p in reports if str(p).startswith(group)]
+              counts=[sum(int(t.get(k,0)) for t in items) for k in ('tests','failures','errors','skipped')]
+              print('SUITE',group or 'reactor',len(items),'reported/tests failures errors skips',counts)
+              assert counts[0]>25 and counts[1:3]==[0,0]
+          for name in ['FormatStringBuilderTest','XYZWriterTest','PDBWriterTest']:
+              r,=[ET.parse(p).getroot() for p in reports if p.name.endswith('.'+name+'.xml')]
+              print('CLASS',name,r.get('tests'),r.get('skipped'))
+              if name=='FormatStringBuilderTest':
+                  t,=[t for t in r.findall('testcase') if t.get('name','').startswith('testDecimalSettingsDoNotCarryOver')]
+                  assert t.find('skipped') is None
+          PY
+      - name: Compare two baseline loaders and the patch in both JVM orders
+        run: |
+          set -euo pipefail
+          mvn -B -q -f storage/pdb/pom.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=test -Dmdep.outputFile="$PWD/probe-cp"
+          cp="storage/pdb/target/classes:$(cat probe-cp)"
+          mkdir before after plain driver
+          fmt=storage/io/src/main/java/org/openscience/cdk/io/FormatStringBuilder.java
+          git show "HEAD^:$fmt" > plain/FormatStringBuilder.java
+          cat > Convert.java <<'JAVA'
+          package org.openscience.cdk.io;
+          import java.io.*;
+          import java.util.List;
+          import org.openscience.cdk.ChemFile;
+          import org.openscience.cdk.interfaces.IAtomContainer;
+          import org.openscience.cdk.tools.manipulator.ChemFileManipulator;
+
+          public class Convert {
+              public static String version() {
+                  return FormatStringBuilder.class.getProtectionDomain().getCodeSource().getLocation().toString();
+              }
+              public static long[] convert(String src, String dst, boolean pdb) throws Exception {
+                  long start=System.nanoTime();
+                  List<IAtomContainer> mols;
+                  try (PDBReader r=new PDBReader(new FileInputStream(src))) {
+                      mols=ChemFileManipulator.getAllAtomContainers(r.read(new ChemFile()));
+                  }
+                  long middle=System.nanoTime();
+                  if(pdb) {
+                      try(PDBWriter w=new PDBWriter(new FileOutputStream(dst))) {
+                          for (IAtomContainer m:mols) w.write(m);
+                      }
+                  } else {
+                      try(XYZWriter w=new XYZWriter(new FileOutputStream(dst))) {
+                          for (IAtomContainer m:mols) w.write(m);
+                      }
+                  }
+                  long end=System.nanoTime();
+                  long atoms=0;
+                  for(IAtomContainer m:mols) atoms+=m.getAtomCount();
+                  if(atoms<1) throw new AssertionError(src);
+                  return new long[]{end-start,middle-start,end-middle,atoms,mols.size()};
+              }
+          }
+          JAVA
+          cat > FilesBench.java <<'JAVA'
+          import java.util.*;
+          import java.net.*;
+          import java.lang.reflect.Method;
+          import java.io.File;
+          import java.nio.file.*;
+
+          public class FilesBench {
+              static final int[][] ORDERS={{0,1,2},{1,2,0},{2,0,1},{2,1,0},{1,0,2},{0,2,1}};
+              static final ClassLoader[] ld=new ClassLoader[3];
+              static final Method[] methods=new Method[3];
+              static long[] run(int i,String src,Path out,boolean pdb)throws Exception{
+                  Thread.currentThread().setContextClassLoader(ld[i]);
+                  return (long[])methods[i].invoke(null,src,out.toString(),pdb);
+              }
+              public static void main(String[] a) throws Exception {
+                  int cycle=Integer.parseInt(a[0]);
+                  String[] paths=a[1].split(":");
+                  URL[] urls=new URL[paths.length+1];
+                  for(int i=0;i<paths.length;i++) urls[i+1]=new File(paths[i]).toURI().toURL();
+                  for(int k=0;k<3;k++) {
+                      int i=cycle==0?k:2-k;
+                      urls[0]=new File(i==2?"after":"before").toURI().toURL();
+                      ld[i]=new URLClassLoader(urls.clone(), ClassLoader.getPlatformClassLoader());
+                      Thread.currentThread().setContextClassLoader(ld[i]);
+                      Class<?> c=Class.forName("org.openscience.cdk.io.Convert",true,ld[i]);
+                      String origin=(String)c.getMethod("version").invoke(null);
+                      if(!origin.equals(urls[0].toString())) throw new AssertionError(origin);
+                      System.out.println("LOADED "+cycle+" "+i+" "+origin);
+                      methods[i]=c.getMethod("convert",String.class,String.class,boolean.class);
+                  }
+                  for(int x=2;x<a.length;x++) {
+                      String src=a[cycle==0?x:a.length+1-x];
+                      String name=Path.of(src).getFileName().toString();
+                      for(int order=0;order<2;order++) {
+                          boolean pdb=order==cycle;
+                          String dest=pdb?"PDB":"XYZ";
+                          Path ref=Path.of("expected."+dest);
+                          long[] expected=run(0,src,ref,pdb);
+                          try(var lines=Files.lines(ref)) {
+                              long records=pdb?lines.filter(s->s.startsWith("ATOM  ")||s.startsWith("HETATM")).count():lines.count()-expected[4]*2;
+                              if(records!=expected[3])throw new AssertionError(name+" "+dest+" "+records+" vs "+expected[3]);
+                          }
+                          System.out.println("DATA "+cycle+" "+name+" "+dest+" "+expected[3]+" "+expected[4]+" "+Files.size(ref));
+                          for(int r=0;r<18;r++) {
+                              int[] permutation=ORDERS[cycle==0?r%6:5-r%6];
+                              long[][] measurements=new long[3][];
+                              for(int slot=0;slot<3;slot++){
+                                  int i=permutation[slot];
+                                  Path out=Path.of("measured-"+slot+"."+dest);
+                                  long[] v=run(i,src,out,pdb);
+                                  if(v[3]!=expected[3]||v[4]!=expected[4]||Files.mismatch(ref,out)!=-1)throw new AssertionError(name+" "+dest+" "+i);
+                                  measurements[i]=v;
+                              }
+                              if(r<6) continue;
+                              System.out.printf(Locale.ROOT,"ROUND %d %s %s %d %d%d%d",cycle,name,dest,r-6,permutation[0],permutation[1],permutation[2]);
+                              for(long[] m:measurements)System.out.printf(Locale.ROOT," %d %d %d",m[0],m[1],m[2]);
+                              System.out.println();
+                          }
+                      }
+                  }
+              }
+          }
+          JAVA
+          javac --release 8 -proc:none -d before plain/FormatStringBuilder.java
+          javac --release 8 -proc:none -d after "$fmt"
+          javac -proc:none -cp "$cp" -d driver Convert.java FilesBench.java
+          cdkr=storage/pdb/src/test/resources/org/openscience/cdk/io
+          df -Th .
+          for pass in 0 1; do
+            java -Xms1g -Xmx1g -cp driver FilesBench "$pass" "driver:$cp" "$cdkr"/{coffeine,1CRN,1A00,1XKQ,1CKV}.pdb
+          done | tee rounds.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          from collections import Counter,defaultdict
+          rows=defaultdict(list)
+          facts={}
+          for line in Path('rounds.txt').read_text().splitlines():
+              fields=line.split()
+              if not fields or fields[0] not in ('DATA','ROUND'):continue
+              mode,cycle,name,kind,*parts=fields
+              key=name,kind
+              if mode=='DATA':
+                  assert facts.setdefault(key,parts)==parts
+                  continue
+              index,order,*parts=parts
+              assert sorted(order)==list('012')
+              a,ar,aw,b,br,bw,c,cr,cw=map(int,parts)
+              assert a==ar+aw and b==br+bw and c==cr+cw and min(map(int,parts))>0
+              rows[key].append((int(cycle),int(index),order,(a+b)/2,c,100*(1-2*c/(a+b)),100*(1-b/a),100*(1-2*cw/(aw+bw)),100*(1-2*cr/(ar+br))))
+          assert len(rows)==10
+          print('SUMMARY base_ms new_ms paired_saving_pct wins control_signed_pct write_saving_pct read_saving_pct two_JVM_savings_pct')
+          for key,results in rows.items():
+              assert len(results)==24
+              cycles=[]
+              for cycle in range(2):
+                  a=[r for r in results if r[0]==cycle]
+                  assert [r[1] for r in a]==list(range(12))
+                  assert sorted(Counter(r[2] for r in a).values())==[2]*6
+                  cycles.append(round(median(r[5]for r in a),3))
+              med=lambda k: median(r[k]for r in results)
+              print('FILE',*key,round(med(3)/1e6,4),round(med(4)/1e6,4),round(med(5),3),sum(r[5]>0 for r in results),*(round(med(k),3)for k in [6,7,8]),*cycles)
+          PY

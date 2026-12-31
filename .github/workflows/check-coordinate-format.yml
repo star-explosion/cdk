@@ -1,0 +1,214 @@
+name: Compare CDK coordinate output and formatter allocations
+on:
+  push:
+    branches: ['verify/coordinate-format-f0f2545']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/cdk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['8', '27']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2a082da8c4e5eadaaf1ee940b967f0bc0dc22b18
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Verify source files and versions
+        run: |
+          set -euxo pipefail
+          git log --oneline -2
+          test "$(git rev-parse HEAD)" = 2a082da8c4e5eadaaf1ee940b967f0bc0dc22b18
+          test "$(git rev-parse HEAD^)" = f0f2545d868de395a7edfb3416d80ab73f0a3651
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' storage/io/src/main/java/org/openscience/cdk/io/FormatStringBuilder.java storage/io/src/test/java/org/openscience/cdk/io/FormatStringBuilderTest.java)"
+          mvn -v
+          lscpu | grep -m1 'Model name'
+      - name: Run upstream clean install with the patch
+        run: |
+          set -euo pipefail
+          mvn -q -B clean install
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          reports=list(pathlib.Path('.').glob('**/target/surefire-reports/TEST-*.xml'))
+          for group in ['storage/io/', 'storage/pdb/', '']:
+              items=[ET.parse(p).getroot() for p in reports if str(p).startswith(group)]
+              counts=[sum(int(t.get(k,0)) for t in items) for k in ('tests','failures','errors','skipped')]
+              print('SUITE',group or 'all',len(items),'reported/tests failures errors skips',counts)
+              assert counts[0]>25 and counts[1:3]==[0,0]
+          for name in ['FormatStringBuilderTest','XYZWriterTest','PDBWriterTest']:
+              r,=[ET.parse(p).getroot() for p in reports if p.name.endswith('.'+name+'.xml')]
+              print('CLASS',name,r.get('tests'),r.get('skipped'))
+              if name=='FormatStringBuilderTest':
+                  t,=[t for t in r.findall('testcase') if t.get('name','').startswith('testDecimalSettingsDoNotCarryOver')]
+                  assert t.find('skipped') is None
+          PY
+      - name: Compile both versions and compare in the same JVM
+        run: |
+          set -euo pipefail
+          mvn -B -q -f storage/pdb/pom.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=test -Dmdep.outputFile="$PWD/probe-cp"
+          cp="storage/pdb/target/classes:$(cat probe-cp)"
+          mkdir before after plain driver
+          fmt=storage/io/src/main/java/org/openscience/cdk/io/FormatStringBuilder.java
+          git show "HEAD^:$fmt" > plain/FormatStringBuilder.java
+          cat > Probe.java <<'JAVA'
+          package org.openscience.cdk.io;
+
+          import java.io.*;
+          import java.util.*;
+          import java.lang.management.ManagementFactory;
+          import java.nio.charset.StandardCharsets;
+          import org.openscience.cdk.ChemFile;
+          import org.openscience.cdk.interfaces.IAtomContainer;
+          import org.openscience.cdk.tools.manipulator.ChemFileManipulator;
+
+          public class Probe {
+              static final com.sun.management.ThreadMXBean MX =
+                  (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+              static final long THREAD = Thread.currentThread().getId();
+              static List<IAtomContainer> mols;
+              public static String version() {
+                  return FormatStringBuilder.class.getProtectionDomain().getCodeSource().getLocation().toString();
+              }
+              public static int[] load(String path) throws Exception {
+                  try (PDBReader rd = new PDBReader(new FileInputStream(path))) {
+                      mols = ChemFileManipulator.getAllAtomContainers(rd.read(new ChemFile()));
+                  }
+                  int n=0;
+                  for (IAtomContainer m : mols) n += m.getAtomCount();
+                  if (n == 0 || !MX.isThreadAllocatedMemorySupported() || !MX.isThreadAllocatedMemoryEnabled()) throw new AssertionError(path);
+                  return new int[]{mols.size(),n};
+              }
+              public static Object[] run(boolean pdb, int repeat) throws Exception {
+                  String out=null;
+                  long size=0;
+                  long bytes=MX.getThreadAllocatedBytes(THREAD);
+                  long t0=System.nanoTime();
+                  for (int i=0;i<repeat;i++) {
+                      StringWriter dest=new StringWriter();
+                      if (pdb) {
+                          try(PDBWriter w=new PDBWriter(dest)) {
+                              for (IAtomContainer m:mols) w.write(m);
+                          }
+                      } else {
+                          try(XYZWriter w=new XYZWriter(dest)) {
+                              for (IAtomContainer m:mols) w.write(m);
+                          }
+                      }
+                      out=dest.toString();
+                      size+=out.length();
+                  }
+                  long dt=System.nanoTime()-t0;
+                  bytes=MX.getThreadAllocatedBytes(THREAD)-bytes;
+                  if (size<=0 || size!=(long)out.length()*repeat || bytes<=0) throw new AssertionError();
+                  return new Object[]{out.getBytes(StandardCharsets.UTF_8),dt,bytes};
+              }
+              public static List<String> cases() {
+                  Locale.setDefault(Locale.GERMANY);
+                  FormatStringBuilder f=new FormatStringBuilder("");
+                  Random r=new Random(57);
+                  String[] forms={"%f","%.2f","%8.3f","%-8.6f","%.0f","%'.2f","%'+.5f","%+g","%.12g","%.1e","%E","%.4e","%.20f"};
+                  double[] values={0.,-0.,2.5,3.5,0.0625,1e9,Double.NaN,Double.NEGATIVE_INFINITY,Double.POSITIVE_INFINITY,
+                                   Double.MAX_VALUE, Double.MIN_VALUE, Double.MIN_NORMAL, 1234.125, -123456.75};
+                  List<String> result=new ArrayList<>();
+                  for (String fmt:forms) for(double x:values) result.add(f.reset(fmt).format(x).toString());
+                  for (int i=0;i<20000;i++) {
+                      String fmt=forms[r.nextInt(forms.length)];
+                      double x=i%3==0 ? Double.longBitsToDouble(r.nextLong()) : (r.nextDouble()-.5)*20000;
+                      result.add(f.reset(fmt).format(x).toString());
+                  }
+                  return result;
+              }
+          }
+          JAVA
+          cat > Compare.java <<'JAVA'
+          import java.net.*;
+          import java.lang.reflect.Method;
+          import java.io.*;
+          import java.util.*;
+
+          public class Compare {
+              static double med(double[] a) {
+                  Arrays.sort(a);
+                  return (a[(a.length-1)/2]+a[a.length/2])/2;
+              }
+              public static void main(String[] args) throws Exception {
+                  URL[] urls = new URL[args[0].split(":").length+1];
+                  int idx=1;
+                  for(String s:args[0].split(":")) urls[idx++]=new File(s).toURI().toURL();
+                  Class<?>[] impl=new Class<?>[2];
+                  ClassLoader[] ld=new ClassLoader[2];
+                  Method[] run=new Method[2];
+                  List<?>[] examples=new List<?>[2];
+                  for (int i=0;i<2;i++) {
+                      urls[0]=new File(i==0?"before":"after").toURI().toURL();
+                      ld[i]=new URLClassLoader(urls.clone(), ClassLoader.getSystemClassLoader().getParent());
+                      Thread.currentThread().setContextClassLoader(ld[i]);
+                      impl[i]=Class.forName("org.openscience.cdk.io.Probe", true, ld[i]);
+                      String origin=(String)impl[i].getMethod("version").invoke(null);
+                      System.out.println("LOADED "+origin);
+                      if (!origin.equals(urls[0].toString())) throw new AssertionError();
+                      run[i]=impl[i].getMethod("run",boolean.class,int.class);
+                      examples[i]=(List<?>)impl[i].getMethod("cases").invoke(null);
+                  }
+                  if (!examples[0].equals(examples[1])) {
+                      for(int j=0;j<examples[0].size();j++) if(!examples[0].get(j).equals(examples[1].get(j)))
+                          throw new AssertionError(j+" "+examples[0].get(j)+" "+examples[1].get(j));
+                      throw new AssertionError("case count");
+                  }
+                  System.out.println("FORMATS "+examples[0].size()+" identical, Locale.GERMANY");
+                  for(int a=1;a<args.length;a++) {
+                      int[][] counts=new int[2][];
+                      for(int i=0;i<2;i++) {
+                          Thread.currentThread().setContextClassLoader(ld[i]);
+                          counts[i]=(int[])impl[i].getMethod("load",String.class).invoke(null,args[a]);
+                      }
+                      if(!Arrays.equals(counts[0], counts[1])) throw new AssertionError();
+                      int n=counts[0][1], repeat=Math.max(1, 4500/n);
+                      System.out.println("INPUT "+args[a]+" models="+counts[0][0]+" atoms="+n+" batch="+repeat);
+                      for (boolean pdb: new boolean[]{true,false}) {
+                          String label=new File(args[a]).getName()+" "+(pdb?"PDB":"XYZ");
+                          int rounds=16, wins=0;
+                          double[] gains=new double[rounds],saved=new double[rounds];
+                          double[][] ms=new double[2][rounds], mem=new double[2][rounds];
+                          for(int r=-10;r<rounds;r++) {
+                              byte[][] out=new byte[2][];
+                              for(int k=0;k<2;k++) {
+                                  int i=(r+k)&1;
+                                  Thread.currentThread().setContextClassLoader(ld[i]);
+                                  Object[] measurement=(Object[])run[i].invoke(null,pdb,repeat);
+                                  out[i]=(byte[])measurement[0];
+                                  if(r>=0) {
+                                      ms[i][r]=(Long)measurement[1]/1e6/repeat;
+                                      mem[i][r]=(Long)measurement[2]/(double)repeat;
+                                  }
+                              }
+                              if(!Arrays.equals(out[0],out[1]) || out[0].length<n*8) throw new AssertionError(label);
+                              if(r<0) continue;
+                              if(ms[1][r]<ms[0][r]) wins++;
+                              gains[r]=100*(1-ms[1][r]/ms[0][r]);
+                              saved[r]=100*(1-mem[1][r]/mem[0][r]);
+                              System.out.printf(Locale.ROOT,"PAIR %s %d %d %.6f %.6f %.0f %.0f%n", label,r,out[0].length,ms[0][r],ms[1][r],mem[0][r],mem[1][r]);
+                          }
+                          System.out.printf(Locale.ROOT,"RESULT %s ms %.4f %.4f paired_save %.3f wins %d/16 allocated %.0f %.0f paired_save %.3f%n",
+                                            label,med(ms[0]),med(ms[1]),med(gains),wins,med(mem[0]),med(mem[1]),med(saved));
+                      }
+                  }
+              }
+          }
+          JAVA
+          javac -proc:none -d before plain/FormatStringBuilder.java
+          javac -proc:none -d after "$fmt"
+          javac -proc:none -cp "$cp" -d driver Probe.java Compare.java
+          cdkr=storage/pdb/src/test/resources/org/openscience/cdk/io
+          java -Xms1g -Xmx1g -XX:+UseParallelGC -cp driver Compare "driver:$cp" "$cdkr"/{1CRN,1A00,1XKQ,1CKV}.pdb

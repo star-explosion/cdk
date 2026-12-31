@@ -115,6 +115,12 @@ class FormatStringBuilderTest {
     }
 
     @Test
+    void testDecimalSettingsDoNotCarryOver() {
+        fsb.reset("%'.2f %.1e %f").format(1234.5).format(25.0).format(1234.125);
+        Assertions.assertEquals("1,234.50 2.5e01 1234.125", fsb.toString());
+    }
+
+    @Test
     void testFormat_int() {
         fsb.reset("[%d]").format(600);
         Assertions.assertEquals("[600]", fsb.toString());

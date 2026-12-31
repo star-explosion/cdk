@@ -117,6 +117,8 @@ class FormatStringBuilder {
     /** The current index. */
     private int index = 0;
 
+    private NumberFormat decimalFormat;
+
     // ==================================================================== //
 
     /**
@@ -347,7 +349,9 @@ class FormatStringBuilder {
         if ((fmt.flags & SCI) > 0) {
             nf = new DecimalFormat("0.#E00", DecimalFormatSymbols.getInstance(Locale.ROOT));
         } else {
-            nf = NumberFormat.getInstance(Locale.ROOT);
+            if (decimalFormat == null)
+                decimalFormat = NumberFormat.getInstance(Locale.ROOT);
+            nf = decimalFormat;
         }
         nf.setGroupingUsed((fmt.flags & GROUPING) != 0);
         if (fmt.precision != -1) {
